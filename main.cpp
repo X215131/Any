@@ -13,9 +13,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
 
 MYMOD(net.shubham.carboost_shake, GTASA CarBoost + Dynamic Shake, 1.0.0, Shubham)
 NEEDGAME(com.rockstargames.gtasa)
+
+
+// ---- file log: written next to the game's data so it can be read without adb
+static void FLog(const char* fmt, ...)
+{
+    char msg[300];
+    va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
+    logger->Info("%s", msg);
+    const char* paths[] = {
+        "/sdcard/Android/data/com.rockstargames.gtasa/files/carboost_shake.log",
+        "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files/carboost_shake.log",
+        "/sdcard/Android/data/com.rockstargames.gtasa/mods/carboost_shake.log" };
+    for (auto p : paths) { FILE* f = fopen(p, "a"); if (f) { fprintf(f, "%s\n", msg); fclose(f); return; } }
+}
 
 struct CVector { float x, y, z; };   // 3 floats = HFA on AArch64 (passed/returned in s0-s2)
 
@@ -50,7 +65,7 @@ static void LoadIni()
             else if (!strcmp(line, "enableBoost")) S.enableBoost = v != 0;
             else if (!strcmp(line, "enableShake")) S.enableShake = v != 0;
         }
-        fclose(f); logger->Info("ini loaded: %s", p); return;
+        fclose(f); FLog("ini loaded: %s", p); return;
     }
 }
 
@@ -73,9 +88,9 @@ static uintptr_t Sym(void* h, std::initializer_list<const char*> names)
 {
     for (auto n : names) {
         uintptr_t a = aml->GetSym(h, n);
-        if (a) { logger->Info("sym ok  : %s", n); return a; }
+        if (a) { FLog("sym ok  : %s", n); return a; }
     }
-    logger->Error("sym MISSING: %s (+%d alternatives)", *names.begin(), (int)names.size() - 1);
+    FLog("sym MISSING: %s (+%d alternatives)", *names.begin(), (int)names.size() - 1);
     return 0;
 }
 
@@ -91,7 +106,7 @@ static bool VerifyOffset(void* veh)
     CVector v = GetSpeedFn(veh, CVector{0, 0, 0});
     g_speedOk = fabsf(v.x-mv[0]) < 0.05f && fabsf(v.y-mv[1]) < 0.05f && fabsf(v.z-mv[2]) < 0.05f;
     g_speedChecked = true;
-    logger->Info("move-speed offset 0x%x %s", MOVE_SPEED_OFF, g_speedOk ? "verified" : "FAILED check, plugin disabled");
+    FLog("move-speed offset 0x%x %s", MOVE_SPEED_OFF, g_speedOk ? "verified" : "FAILED check, plugin disabled");
     return g_speedOk;
 }
 
@@ -99,11 +114,21 @@ static bool VerifyOffset(void* veh)
 static uint64_t NowMs() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ull + t.tv_nsec / 1000000; }
 static uint64_t g_lastBoost;
 
+static uint64_t g_lastDiag; static bool g_firstTick;
 static void Tick()
 {
+    if (!g_firstTick) { g_firstTick = true; FLog("Tick running (frame hook works)"); }
     if (!FindPlayerVehicle || !GetSpeedFn) return;
     void* veh = FindPlayerVehicle(-1, false);                 // script: player driving a car
     if (!veh) return;
+    uint64_t dn = NowMs();
+    if (dn - g_lastDiag > 3000) {
+        g_lastDiag = dn;
+        const float* d = (const float*)((uintptr_t)veh + MOVE_SPEED_OFF);
+        FLog("in vehicle: speed_vec=%.3f %.3f %.3f checked=%d ok=%d horn=%d",
+             d[0], d[1], d[2], (int)g_speedChecked, (int)g_speedOk,
+             (int)(GetPadFn && PadHornFn ? PadHornFn(GetPadFn(0), false) : -1));
+    }
 
     if (!g_speedChecked) { if (!VerifyOffset(veh)) return; if (!g_speedChecked) return; }
     if (!g_speedOk) return;
@@ -135,13 +160,13 @@ static void Tick()
 static void (*CTimer_Update_orig)();
 static void CTimer_Update_hook() { CTimer_Update_orig(); Tick(); }
 
-ON_MOD_PRELOAD() { logger->SetTag("CarBoostShake"); }
+ON_MOD_PRELOAD() { logger->SetTag("CarBoostShake"); FLog("preload: plugin file was loaded by AML"); }
 
 ON_MOD_LOAD()
 {
     LoadIni();
     void* h = aml->GetLibHandle("libGTASA.so");
-    if (!h) { logger->Error("libGTASA.so not found"); return; }
+    if (!h) { FLog("libGTASA.so not found"); return; }
 
     FindPlayerVehicle = (FindPlayerVehicle_t)Sym(h, {"_Z17FindPlayerVehicleib"});
     GetSpeedFn        = (GetSpeed_t)Sym(h, {"_ZN9CPhysical8GetSpeedE7CVector"});
@@ -152,7 +177,7 @@ ON_MOD_LOAD()
     PadHornFn         = (PadHorn_t)Sym(h, {"_ZN4CPad7GetHornEb"});
 
     uintptr_t upd = Sym(h, {"_ZN6CTimer6UpdateEv"});
-    if (!upd) { logger->Error("no per-frame hook point, plugin idle"); return; }
+    if (!upd) { FLog("no per-frame hook point, plugin idle"); return; }
     aml->Hook((void*)upd, (void*)CTimer_Update_hook, (void**)&CTimer_Update_orig);
-    logger->Info("loaded");
+    FLog("loaded");
 }
