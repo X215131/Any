@@ -10,8 +10,12 @@ jobs:
       - name: Get AML headers
         run: |
           git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git aml
-          ls aml/include
-          cp -r aml/include ./include
+          find aml -name amlmod.h
+          D=$(dirname "$(find aml -name amlmod.h | head -1)")
+          echo "headers dir: $D"
+          mkdir -p include/mod
+          cp -r "$D"/. include/mod/
+          ls include/mod
       - name: Build arm64
         run: |
           $ANDROID_NDK_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
@@ -19,4 +23,3 @@ jobs:
         with:
           name: carboost_shake
           path: libs/arm64-v8a/libcarboost_shake.so
-          
