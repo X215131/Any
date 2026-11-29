@@ -37,11 +37,13 @@ struct CVector { float x, y, z; };   // 3 floats = HFA on AArch64 (passed/return
 // ---------------------------------------------------------------- settings
 // Optional file: <mods folder>/carboost_shake.ini   (key=value, # comments)
 static struct {
+    int   boostWidget  = -1;     // used when boostTrigger=5: on-screen widget id (see log 'touched widgets')
     float boostMul     = 1.5f;   // script: speed += speed * 0.5
     int   boostPeriod  = 100;    // script: wait 100 ms between boosts
-    int   boostTrigger = 1;      // 1 = horn button held, 2 = always on (script's key 0x26 has no touch equivalent)
+    int   boostTrigger = 6;      // 1 = horn, 2 = always on, 3 = handbrake, 4 = nitro button, 5 = widget id (boostWidget), 6 = red POWER button (default), 7 = red POWER button or horn (script's key 0x26 has no touch equivalent)
     float shakeDiv     = 24.0f;  // script: intensity = speed / 24
     float shakeMax     = 2.7f;   // script: clamp 2.7
+    bool  debug        = false;  // true: log touched widgets + live pad values (costs a little FPS)
     bool  enableBoost  = true;
     bool  enableShake  = true;
 } S;
@@ -58,10 +60,12 @@ static void LoadIni()
             char* eq = strchr(line, '='); if (!eq || line[0] == '#') continue;
             *eq = 0; float v = (float)atof(eq + 1);
             if (!strcmp(line, "boostMul")) S.boostMul = v;
+            else if (!strcmp(line, "boostWidget")) S.boostWidget = (int)v;
             else if (!strcmp(line, "boostPeriod")) S.boostPeriod = (int)v;
             else if (!strcmp(line, "boostTrigger")) S.boostTrigger = (int)v;
             else if (!strcmp(line, "shakeDiv")) S.shakeDiv = v;
             else if (!strcmp(line, "shakeMax")) S.shakeMax = v;
+            else if (!strcmp(line, "debug")) S.debug = v != 0;
             else if (!strcmp(line, "enableBoost")) S.enableBoost = v != 0;
             else if (!strcmp(line, "enableShake")) S.enableShake = v != 0;
         }
@@ -74,7 +78,9 @@ typedef void* (*FindPlayerVehicle_t)(int playerNum, bool includeRemote);
 typedef CVector (*GetSpeed_t)(void* physical, CVector point);       // CPhysical::GetSpeed
 typedef void (*AddShakeSimple_t)(void* cam, float time, int type, float intensity); // CCamera::AddShakeSimple = opcode 099C
 typedef void* (*GetPad_t)(int);
-typedef bool (*PadHorn_t)(void* pad, bool);                                         // CPad::GetHorn
+typedef int (*PadHorn_t)(void* pad, bool);       // CPad::GetHorn: returns CTouchInterface::IsTouched() value, NOT a clean bool
+typedef int (*IsTouched_t)(int widget, void* pos, int a);   // CTouchInterface::IsTouched (a=0 -> no side effects)
+typedef int (*PadBtn_t)(void* pad);              // CPad::GetHandBrake / GetNitroFired
 
 static FindPlayerVehicle_t FindPlayerVehicle;
 static GetSpeed_t          GetSpeedFn;
@@ -82,6 +88,14 @@ static AddShakeSimple_t    AddShakeSimpleFn;
 static uintptr_t           trainVtbl;   // &_ZTV6CTrain + 16
 static GetPad_t            GetPadFn;
 static PadHorn_t           PadHornFn;
+static PadBtn_t            PadHandBrakeFn, PadNitroFn;
+static IsTouched_t         IsTouchedFn;
+typedef void (*SetEnabled_t)(void* widget, bool on);   // CWidget::SetEnabled
+static SetEnabled_t        SetEnabledFn;
+static void**              pWidgets;                  // CTouchInterface::m_pWidgets[190]
+static const int WIDGET_ARCADE_POWER_OFF = 38;        // the red POWER button (texture ArcadeButton_ExitDown)
+static bool                g_redShown;
+static const int NUM_WIDGETS = 190;   // sizeof(CTouchInterface::m_pWidgets)/8 in this libGTASA
 static void*               pTheCamera;
 
 static uintptr_t Sym(void* h, std::initializer_list<const char*> names)
@@ -114,20 +128,48 @@ static bool VerifyOffset(void* veh)
 static uint64_t NowMs() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ull + t.tv_nsec / 1000000; }
 static uint64_t g_lastBoost;
 
+
+// Show/hide the game's own red POWER button (arcade exit button) while driving.
+static void ShowRedButton(bool on)
+{
+    if (!pWidgets || !SetEnabledFn || g_redShown == on) return;
+    void* w = pWidgets[WIDGET_ARCADE_POWER_OFF];
+    if (!w) return;
+    SetEnabledFn(w, on); g_redShown = on;
+}
+static void KeepRedButtonOn()   // the game may switch it off again, so re-assert each frame
+{
+    if (!pWidgets || !SetEnabledFn) return;
+    void* w = pWidgets[WIDGET_ARCADE_POWER_OFF];
+    if (w) { SetEnabledFn(w, true); g_redShown = true; }
+}
+static bool RedButtonHeld()
+{
+    return IsTouchedFn && IsTouchedFn(WIDGET_ARCADE_POWER_OFF, nullptr, 0) != 0;
+}
 static uint64_t g_lastDiag; static bool g_firstTick;
 static void Tick()
 {
     if (!g_firstTick) { g_firstTick = true; FLog("Tick running (frame hook works)"); }
     if (!FindPlayerVehicle || !GetSpeedFn) return;
     void* veh = FindPlayerVehicle(-1, false);                 // script: player driving a car
-    if (!veh) return;
+    const bool wantRed = S.enableBoost && (S.boostTrigger == 6 || S.boostTrigger == 7);
+    if (!veh) { if (wantRed) ShowRedButton(false); return; }
+    if (wantRed) KeepRedButtonOn();
     uint64_t dn = NowMs();
-    if (dn - g_lastDiag > 3000) {
+    if (S.debug && dn - g_lastDiag > 3000) {
         g_lastDiag = dn;
         const float* d = (const float*)((uintptr_t)veh + MOVE_SPEED_OFF);
-        FLog("in vehicle: speed_vec=%.3f %.3f %.3f checked=%d ok=%d horn=%d",
+        FLog("in vehicle: speed_vec=%.3f %.3f %.3f checked=%d ok=%d horn=%d handbrake=%d nitro=%d trigger=%d",
              d[0], d[1], d[2], (int)g_speedChecked, (int)g_speedOk,
-             (int)(GetPadFn && PadHornFn ? PadHornFn(GetPadFn(0), false) : -1));
+             (int)(GetPadFn && PadHornFn ? PadHornFn(GetPadFn(0), false) : -1), (int)(GetPadFn && PadHandBrakeFn ? (PadHandBrakeFn(GetPadFn(0)) & 0xff) : -1), (int)(GetPadFn && PadNitroFn ? (PadNitroFn(GetPadFn(0)) & 0xff) : -1), S.boostTrigger);
+    }
+
+    if (S.debug && IsTouchedFn) {   // learn mode: log which on-screen widgets are being touched (only when the set changes)
+        static char last[200]; char cur[200]; int n = 0; cur[0] = 0;
+        for (int w = 0; w < NUM_WIDGETS && n < 180; ++w)
+            if (IsTouchedFn(w, nullptr, 0) != 0) n += snprintf(cur + n, sizeof cur - n, "%d ", w);
+        if (strcmp(cur, last)) { strcpy(last, cur); FLog("touched widgets: [ %s]", cur); }
     }
 
     if (!g_speedChecked) { if (!VerifyOffset(veh)) return; if (!g_speedChecked) return; }
@@ -146,8 +188,16 @@ static void Tick()
 
     // ---- carboost: while trigger held, every 100 ms speed *= 1.5 (script: v += v*0.5; 04BA)
     if (S.enableBoost) {
-        bool held = (S.boostTrigger == 2) ||
-                    (GetPadFn && PadHornFn && PadHornFn(GetPadFn(0), false));
+        bool held = false;
+        void* pad = GetPadFn ? GetPadFn(0) : nullptr;
+        if (S.boostTrigger == 2) held = true;
+        else if (pad && S.boostTrigger == 1 && PadHornFn)      held = PadHornFn(pad, false) != 0;
+        else if (pad && S.boostTrigger == 3 && PadHandBrakeFn) held = (PadHandBrakeFn(pad) & 0xff) != 0;
+        else if (pad && S.boostTrigger == 4 && PadNitroFn)     held = (PadNitroFn(pad) & 0xff) != 0;
+        else if (S.boostTrigger == 6) held = RedButtonHeld();
+        else if (S.boostTrigger == 7) held = RedButtonHeld() || (pad && PadHornFn && PadHornFn(pad, false) != 0);
+        else if (S.boostTrigger == 5 && IsTouchedFn && S.boostWidget >= 0 && S.boostWidget < NUM_WIDGETS)
+            held = IsTouchedFn(S.boostWidget, nullptr, 0) != 0;
         uint64_t now = NowMs();
         if (held && now - g_lastBoost >= (uint64_t)S.boostPeriod) {
             g_lastBoost = now;
@@ -175,6 +225,11 @@ ON_MOD_LOAD()
     pTheCamera        = (void*)Sym(h, {"TheCamera"});
     GetPadFn          = (GetPad_t)Sym(h, {"_ZN4CPad6GetPadEi"});
     PadHornFn         = (PadHorn_t)Sym(h, {"_ZN4CPad7GetHornEb"});
+    PadHandBrakeFn    = (PadBtn_t)Sym(h, {"_ZN4CPad12GetHandBrakeEv"});
+    PadNitroFn        = (PadBtn_t)Sym(h, {"_ZN4CPad13GetNitroFiredEv"});
+    SetEnabledFn      = (SetEnabled_t)Sym(h, {"_ZN7CWidget10SetEnabledEb"});
+    pWidgets          = (void**)Sym(h, {"_ZN15CTouchInterface10m_pWidgetsE"});
+    IsTouchedFn       = (IsTouched_t)Sym(h, {"_ZN15CTouchInterface9IsTouchedENS_9WidgetIDsEP9CVector2Di"});
 
     uintptr_t upd = Sym(h, {"_ZN6CTimer6UpdateEv"});
     if (!upd) { FLog("no per-frame hook point, plugin idle"); return; }
