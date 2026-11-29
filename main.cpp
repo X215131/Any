@@ -141,7 +141,18 @@ static void KeepRedButtonOn()   // the game may switch it off again, so re-asser
 {
     if (!pWidgets || !SetEnabledFn) return;
     void* w = pWidgets[WIDGET_ARCADE_POWER_OFF];
-    if (w) { SetEnabledFn(w, true); g_redShown = true; }
+    if (w) {
+        SetEnabledFn(w, true); g_redShown = true;
+        *(uint8_t*)((uintptr_t)w + 0x58) = 255;   // CWidget alpha byte; Draw() returns early when it is 0
+    }
+}
+static void DumpWidget(const char* tag, int id)
+{
+    if (!pWidgets || !pWidgets[id]) { FLog("%s: widget %d is NULL", tag, id); return; }
+    const uint8_t* b = (const uint8_t*)pWidgets[id];
+    const float* r = (const float*)(b + 0x2c);
+    FLog("%s: id=%d tex=%p alpha=%u en=%u flags=0x%x rect=[%.1f %.1f %.1f %.1f]",
+         tag, id, *(void* const*)(b + 0x10), b[0x58], b[0x59], *(const uint32_t*)(b + 0x8c), r[0], r[1], r[2], r[3]);
 }
 static bool RedButtonHeld()
 {
@@ -159,6 +170,8 @@ static void Tick()
     uint64_t dn = NowMs();
     if (S.debug && dn - g_lastDiag > 3000) {
         g_lastDiag = dn;
+        DumpWidget("red", WIDGET_ARCADE_POWER_OFF);
+        DumpWidget("horn", 7);
         const float* d = (const float*)((uintptr_t)veh + MOVE_SPEED_OFF);
         FLog("in vehicle: speed_vec=%.3f %.3f %.3f checked=%d ok=%d horn=%d handbrake=%d nitro=%d trigger=%d",
              d[0], d[1], d[2], (int)g_speedChecked, (int)g_speedOk,
